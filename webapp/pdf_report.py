@@ -698,12 +698,7 @@ def build_pdf(s):
          "Daily, 20-30 minutes", "Maintain current cognitive function"]]
     story += [Spacer(1, 4),
               _grid_table([["Category", "Specific Intervention", "Frequency & Duration", "Expected Outcomes"]] + plan,
-                          [36 * mm, 64 * mm, 34 * mm, 41 * mm], st),
-              Paragraph("Clinical Notes:", st["label"])]
-    story += _bullets(["Confirm automatically scored items against the recordings and drawings before release",
-                       "Consider hearing, vision, mood and education level when interpreting the score",
-                       "Involve family or caregivers in follow-up where appropriate",
-                       "Reassess every 6 to 12 months, or sooner if there are new concerns"], st)
+                          [36 * mm, 64 * mm, 34 * mm, 41 * mm], st)]
 
     # --- AI summary
     story += _section("AI-Generated Clinical Summary & Recommendations", st)
