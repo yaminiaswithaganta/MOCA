@@ -978,6 +978,19 @@ class TestPdfReport(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text[:300])
         self.assertLess(len(r.content), 4_500_000)
 
+    def test_findings_follow_the_result(self):
+        from webapp.pdf_report import _finding
+        r = lambda score, mx, crit=None, d=None: {"score": score, "max_score": mx, "criteria": crit,
+                                                 "details": d or {}, "completed": True}
+        self.assertIn("Intact", _finding(1, r(1, 1), True))
+        self.assertEqual(_finding(6, r(1, 2, {"digits_forward": 0, "digits_backward": 1}), True),
+                         "Forward span error, backward span intact; mild isolated lapse in auditory attention")
+        self.assertIn("VELVET, DAISY", _finding(12, r(3, 5, {"face": 1, "velvet": 0, "church": 1, "daisy": 0, "red": 1}), True))
+        self.assertIn("(20 words; cut-off 11)", _finding(10, r(1, 1, {"fluency": 1}, {"words_counted": 20}), True))
+        self.assertIn("scored in Task 12", _finding(5, r(0, 0, d={"trials": [{"n_recalled": 4}]}), True))
+        self.assertNotIn("Task 12", _finding(5, r(0, 0, d={"trials": [{"n_recalled": 4}]}), False))
+        self.assertIn("Not completed", _finding(3, {**r(0, 3), "completed": False}, True))
+
     def test_others_cannot_download(self):
         self.assertEqual(new_examiner().get(f"/api/sessions/{self.sid}/report.pdf").status_code, 404)
         self.assertEqual(self.patient.get(f"/api/sessions/{self.sid}/report.pdf").status_code, 403)

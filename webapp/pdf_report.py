@@ -297,6 +297,91 @@ def _data(s):
             "domains": domains, "age": _age(patient.get("date_of_birth"), on), "date": on}
 
 
+MEMORY_SCORE = "Not scored at this moment"
+
+
+def _memory_score(has_recall):
+    return f"{MEMORY_SCORE} (scored in Task 12)" if has_recall else "Not scored"
+
+
+def _missed(crit, labels=None):
+    """Names of the items scored 0, e.g. ["numbers", "hands"]."""
+    labels = labels or {}
+    return [labels.get(k, k.replace("_", " ")) for k, v in (crit or {}).items() if not v]
+
+
+def _finding(n, r, has_recall):
+    """What one task's result means, written from the result itself (scores, items missed, counts).
+
+    Uses the criteria (which follow an examiner's correction) for what was right or wrong, and the
+    details only for counts such as errors or words."""
+    d = r.get("details") or {}
+    crit = r.get("criteria") or {}
+    score, mx = r["score"], r["max_score"]
+    full = mx > 0 and score == mx
+    if not r.get("completed"):
+        if mx == 0:
+            return "Not completed (skipped or ended early); not scored"
+        return "Not completed (skipped or ended early); scored 0, which may not reflect ability"
+    if n == 1:
+        return ("Intact executive function, set-shifting and visual sequencing" if full else
+                "Errors in alternating number-letter sequencing; executive function and set-shifting need follow-up")
+    if n == 2:
+        return ("Intact visuoconstructional ability and 3-D spatial planning" if full else
+                "Cube not reproduced accurately; possible visuoconstructional difficulty")
+    if n == 3:
+        return ("Intact visuospatial planning, executive function and time concept" if full else
+                f"Missed: {', '.join(_missed(crit))}; visuospatial planning or time concept needs follow-up")
+    if n == 4:
+        return ("Intact confrontation naming and semantic memory" if full else
+                f"Not named correctly: {', '.join(_missed(crit, {'rhino': 'rhinoceros'}))}; naming needs follow-up")
+    if n == 5:
+        trials = [t.get("n_recalled") for t in d.get("trials") or [] if t.get("n_recalled") is not None]
+        if not trials:
+            return _memory_score(has_recall)
+        enc = "show adequate encoding" if trials[-1] >= 4 else "show limited encoding of new words"
+        return f"{_memory_score(has_recall)}; trials {' and '.join(f'{t}/5' for t in trials)} {enc}"
+    if n == 6:
+        fwd, bwd = crit.get("digits_forward", 0), crit.get("digits_backward", 0)
+        if fwd and bwd:
+            return "Intact auditory attention and working memory span (forward and backward)"
+        if bwd:
+            return "Forward span error, backward span intact; mild isolated lapse in auditory attention"
+        if fwd:
+            return "Forward span intact, backward span error; possible working-memory difficulty"
+        return "Forward and backward span errors; auditory attention and working memory need follow-up"
+    if n == 7:
+        errors = (d.get("letters_a") or {}).get("errors")
+        count = f" ({errors} error{'s' if errors != 1 else ''})" if errors is not None and not r.get("corrected_at") else ""
+        return ("Intact sustained attention and vigilance" if full else
+                "Reduced sustained attention and vigilance") + count
+    if n == 8:
+        correct = (d.get("serial7") or {}).get("correct_subtractions")
+        count = f" ({correct}/4 subtractions)" if correct is not None and not r.get("corrected_at") else ""
+        return ("Intact working memory and mental calculation" if full else
+                "Reduced working memory and mental calculation") + count
+    if n == 9:
+        return ("Intact verbal repetition and auditory comprehension" if full else
+                f"Repetition errors ({score} of 2 sentences repeated correctly)")
+    if n == 10:
+        words = d.get("words_counted")
+        count = f" ({words} words; cut-off 11)" if words is not None and not r.get("corrected_at") else ""
+        return ("Intact phonemic fluency and executive retrieval" if full else
+                "Reduced phonemic fluency and executive retrieval") + count
+    if n == 11:
+        return ("Intact abstract and conceptual reasoning" if full else
+                f"Concrete or missing answers: {', '.join(_missed(crit, {'train_bicycle': 'train–bicycle', 'watch_ruler': 'watch–ruler'}))}")
+    if n == 12:
+        if full:
+            return "Intact delayed episodic memory; no indication of memory impairment"
+        return (f"{score} of 5 words recalled (missed: {', '.join(w.upper() for w in _missed(crit))}); "
+                "delayed recall needs follow-up")
+    if n == 13:
+        return ("Fully oriented to time and place" if full else
+                f"Not oriented to: {', '.join(_missed(crit))}")
+    return ""
+
+
 def _task_line(t):
     r = t["r"]
     if r["max_score"] == 0:
@@ -552,7 +637,8 @@ def build_pdf(s):
     for tk in d["tasks"]:
         r = tk["r"]
         crit, rel = TASK_TEXT[tk["n"]]
-        score = "Not scored" if r["max_score"] == 0 else f"{r['score']}/{r['max_score']}"
+        score = (_memory_score(12 in s.tasks).replace(" (", "\n(") if r["max_score"] == 0
+                 else f"{r['score']}/{r['max_score']}")
         if not r.get("completed"):
             score += "\n(not completed)"
         rows.append([f"#{tk['n']}", tk["title"], score, "\n".join("• " + c for c in crit), rel])
@@ -598,11 +684,15 @@ def build_pdf(s):
     story += _section("Evidence-Based Cognitive Recommendations", st)
     story += [Paragraph("COGNITIVE ASSESSMENT: Based on individual MoCA task analysis, the following results "
                         "were identified:", st["body"])]
-    story += _bullets([f"{tk['title']} - Score: " + ("not scored" if tk["r"]["max_score"] == 0 else
-                       f"{tk['r']['score']}/{tk['r']['max_score']}") +
-                       ("" if tk["r"]["max_score"] == 0 else
-                        " (Within expected performance)" if tk["r"]["score"] == tk["r"]["max_score"] else
-                        " (Deficit requiring follow-up)") for tk in d["tasks"]], st)
+    has_recall = 12 in s.tasks
+    lines = []
+    for tk in d["tasks"]:
+        r, finding = tk["r"], _finding(tk["n"], tk["r"], has_recall)
+        if r["max_score"] == 0:               # memory: the finding already says it isn't scored
+            lines.append(f"{tk['title']} - Score: {finding}")
+        else:
+            lines.append(f"{tk['title']} - Score: {r['score']}/{r['max_score']} – {finding}")
+    story += _bullets(lines, st)
     plan = [list(DOMAIN_ADVICE[k][2]) for k, _, _, _ in weak] or [
         ["Cognitive Maintenance", "Reading, puzzles, learning new skills, social engagement",
          "Daily, 20-30 minutes", "Maintain current cognitive function"]]
