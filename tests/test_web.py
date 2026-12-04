@@ -978,6 +978,28 @@ class TestPdfReport(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text[:300])
         self.assertLess(len(r.content), 4_500_000)
 
+    def test_recommendations_follow_the_clinic_rules(self):
+        from webapp import pdf_report as pr
+        with SessionLocal() as db:
+            d = pr._data(db.get(TestSession, self.sid))
+            rules = pr._rule_recommendations(d)                       # every task skipped
+            self.assertTrue(pr._follows_rules(rules), rules)
+            self.assertIn("Repeat the full MoCA", rules[0])
+            good = "1. Repeat the full MoCA (0 of 12 tasks completed)\n2. Arrange a supervised retest\n3. Assess why tasks were skipped"
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
+                    mock.patch.object(ai, "complete", return_value=good) as gpt:
+                self.assertEqual(len(pr._ai_recommendations(d)), 3)
+                prompt = gpt.call_args.args[1]
+                self.assertIn("Write 3–5 recommendations for this patient's MoCA case.", prompt)
+                self.assertIn("Patient ID:", prompt)
+                self.assertNotIn("{case_data}", prompt)
+                self.assertNotIn("{retrieved_chunks}", prompt)
+            bad = "1. Consider a retest\n2. Refer if needed\n3. Assess should it recur"
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
+                    mock.patch.object(ai, "complete", return_value=bad) as gpt:
+                self.assertIsNone(pr._ai_recommendations(d))          # broke the rules twice: rule list used
+                self.assertEqual(gpt.call_count, 2)
+
     def test_findings_follow_the_result(self):
         from webapp.pdf_report import _finding
         r = lambda score, mx, crit=None, d=None: {"score": score, "max_score": mx, "criteria": crit,

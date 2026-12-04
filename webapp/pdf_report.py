@@ -13,6 +13,7 @@ is left out (with a note) when no AI key is set or the service can't be reached.
 
 import io
 import logging
+import re
 from datetime import date, datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -39,7 +40,7 @@ from sqlalchemy.orm import Session  # noqa: E402
 
 from moca_tasks import TASK_IDS, TASK_INFO  # noqa: E402
 
-from . import ai, sessions, storage  # noqa: E402
+from . import ai, manual, sessions, storage  # noqa: E402
 from .auth import current_examiner, get_db  # noqa: E402
 from .db import Examiner  # noqa: E402
 
@@ -403,7 +404,7 @@ report for the examiner who gave the test. Use only the results provided.
 Write these parts, each starting with its label in double asterisks on its own line:
 **Clinical Summary**, **Visuospatial and Executive Function Assessment**, **Memory Assessment**,
 **Attention, Language and Abstraction Assessment**, **Orientation Assessment**,
-**Clinical Interpretation**, **Recommendations** (a numbered list of 3 to 5 practical items).
+**Clinical Interpretation**. Don't write recommendations: they are written separately.
 
 - Refer to the patient by their patient ID, never by name.
 - This is a screening test scored automatically and checked by the examiner: describe findings
@@ -436,6 +437,115 @@ def _ai_summary(d):
     except Exception as e:                 # the report is still useful without the summary
         log.error("report summary failed: %s", e)
         return None
+
+
+# --------------------------------------------------------------------------
+# Recommendations: specific to this patient, each a direct action with the score it comes from
+# --------------------------------------------------------------------------
+# The clinic's own prompt, word for word. {case_data} and {retrieved_chunks} are filled in below.
+RECS_PROMPT = """Write 3–5 recommendations for this patient's MoCA case.
+
+Rules:
+- Base every recommendation on this patient's actual results, and mention the specific score or finding it comes from.
+- Do not use "if", "when", "should", "as needed", or "consider". State each one as a direct action.
+- Start each recommendation with an action verb (Repeat, Refer, Arrange, Assess).
+- No generic advice that would fit any patient.
+- Do not add anything that is not in the case.
+
+Case:
+{case_data}
+
+Context:
+{retrieved_chunks}"""
+
+RECS_SYSTEM = ("You write the recommendations of a MoCA screening report for the examiner who gave the test. "
+               "Refer to the patient by their patient ID, never by name. Reply with a numbered list and nothing else.")
+BANNED_WORDS = re.compile(r"\b(if|when|should|as needed|consider)\b", re.IGNORECASE)
+MANUAL_PASSAGES = 4
+
+# one direct action per weak area; the area's score is added after it
+REC_BY_DOMAIN = {
+    "visuospatial_executive": "Assess executive function in more depth with the Trail Making Test part B",
+    "naming": "Arrange a formal language assessment with a hearing and vision check",
+    "attention": "Repeat the digit span and serial 7s items at the next visit to check the attention result",
+    "language": "Refer for a speech and language therapy assessment",
+    "abstraction": "Assess abstract reasoning further with a similarities test",
+    "delayed_recall": "Refer for a full neuropsychological memory evaluation",
+    "orientation": "Assess orientation and day-to-day functioning in a clinical interview",
+}
+
+
+def _rule_recommendations(d):
+    """3–5 recommendations from the results alone, following the same rules as the AI's."""
+    scored = [t for t in d["tasks"] if t["r"]["max_score"] > 0]
+    done = sum(1 for t in scored if t["r"].get("completed"))
+    total, mx = d["total"], d["max"]
+    recs = []
+    if scored and done < len(scored) / 2:
+        skipped = [t["title"] for t in scored if not t["r"].get("completed")]
+        names = ", ".join(skipped[:3]) + (f" and {len(skipped) - 3} more" if len(skipped) > 3 else "")
+        recs.append(f"Repeat the full MoCA under supervision (only {done} of {len(scored)} scored tasks "
+                    "completed)")
+        recs.append(f"Start the retest with the tasks not completed this time ({names})")
+    else:
+        if not d["full"]:
+            recs.append(f"Give the full 13-task MoCA to obtain a total out of 30 (this test covered {mx} points)")
+        elif total < 26:
+            recs.append(f"Repeat the MoCA in 6 to 12 months with an alternate version to measure change "
+                        f"(total {total}/30, below the normal cut-off of 26)")
+        else:
+            recs.append(f"Record this result as the patient's cognitive baseline (total {total}/30, within the "
+                        "normal range of 26 to 30)")
+        weak = sorted((x for x in d["domains"] if x[3] < x[4] and x[0] in REC_BY_DOMAIN),
+                      key=lambda x: x[3] / x[4])          # the weakest area first
+        recs += [f"{REC_BY_DOMAIN[key]} ({label} {sc}/{dmx})" for key, label, _, sc, dmx in weak]
+        if d["full"] and total >= 26:
+            recs.append(f"Repeat the MoCA in 12 months and compare it with this baseline of {total}/30")
+    if len(recs) < 3:
+        recs.append(f"Review the test's recordings and drawings to confirm the automatic scores "
+                    f"({done} of {len(scored)} scored tasks completed)")
+    return recs[:5]
+
+
+def _manual_context(d):
+    """The manual passages that best match this patient's weaker tasks (the prompt's context)."""
+    weak = [t["title"] for t in d["tasks"] if t["r"]["max_score"] > 0 and t["r"]["score"] < t["r"]["max_score"]]
+    query = ("scoring interpretation follow-up " + " ".join(weak)) if weak else "normal score interpretation follow-up"
+    try:
+        passages = manual.library().search(query, k=MANUAL_PASSAGES)
+    except Exception as e:                 # no manuals here: the case alone still works
+        log.error("report: manual search failed: %s", e)
+        passages = []
+    if not passages:
+        return "No manual passages available."
+    return "\n\n".join(f"[{i}] {p.source}, page {p.page}: {p.text[:700]}" for i, p in enumerate(passages, start=1))
+
+
+def _parse_recommendations(text):
+    return [m.group(1).strip() for m in re.finditer(r"^\s*\d+[.)]\s+(.+)$", text or "", re.MULTILINE)]
+
+
+def _follows_rules(recs):
+    return 3 <= len(recs) <= 5 and all(r[:1].isupper() and not BANNED_WORDS.search(r) for r in recs)
+
+
+def _ai_recommendations(d):
+    """The clinic's prompt, answered by the AI and checked against its rules. None if it can't be done."""
+    if ai.provider() is None:
+        return None
+    prompt = RECS_PROMPT.replace("{case_data}", _summary_prompt(d)).replace("{retrieved_chunks}", _manual_context(d))
+    for _ in range(2):
+        try:
+            recs = _parse_recommendations(ai.complete(RECS_SYSTEM, prompt))
+        except Exception as e:
+            log.error("report recommendations failed: %s", e)
+            return None
+        if _follows_rules(recs):
+            return recs
+        prompt += ("\n\nYour last answer broke the rules. Reply again with 3 to 5 numbered recommendations "
+                   "that follow every rule above.")
+    log.error("report recommendations: the AI's answer broke the rules twice, using the rule-based list")
+    return None
 
 
 def _summary_paragraphs(text, st):
@@ -650,7 +760,6 @@ def build_pdf(s):
     scored_tasks = [tk for tk in d["tasks"] if tk["r"]["max_score"] > 0]
     primary, interpretation = _impression(d["total"], d["max"],
                                           sum(1 for tk in scored_tasks if tk["r"].get("completed")), len(scored_tasks))
-    incomplete = primary.startswith("Incomplete")
     weak = [(key, label, sc, mx) for key, label, _, sc, mx in d["domains"] if sc < mx]
     story += _section("Technical Medical Analysis & Clinical Diagnosis", st)
     story += [Paragraph("CLINICAL DIAGNOSIS:", st["label"]),
@@ -663,16 +772,8 @@ def build_pdf(s):
     if skipped:
         story += _bullets([f"Tasks not completed, scored 0 and may not reflect ability: {', '.join(skipped)}"], st)
     story += [Paragraph("MEDICAL RECOMMENDATION STRATEGIES:", st["label"])]
-    recs = [DOMAIN_ADVICE[k][1] for k, _, _, _ in weak]
-    if incomplete:
-        recs = ["Repeat the MoCA under supervised conditions before interpreting the results"] + recs
-    elif d["full"] and d["total"] < 26:
-        recs += ["Screen for depression (for example the Geriatric Depression Scale) and review medications",
-                 "Repeat the MoCA in 6 to 12 months to monitor change, using an alternate version"]
-    else:
-        recs += ["Maintain cognitive, physical and social activity",
-                 "Repeat screening if new concerns arise or as part of routine follow-up"]
-    story += _bullets(recs, st)
+    rule_recs = _rule_recommendations(d)
+    story += _bullets(rule_recs, st)
     story += [Paragraph("<i>This is a screening result. It supports, but does not replace, a clinical diagnosis "
                         "by a qualified professional.</i>", st["body"])]
 
@@ -703,9 +804,14 @@ def build_pdf(s):
     # --- AI summary
     story += _section("AI-Generated Clinical Summary & Recommendations", st)
     summary = _ai_summary(d)
-    story += (_summary_paragraphs(summary, st) if summary else
-              [Paragraph("The AI summary isn't available for this report (no AI key is set, or the service "
-                         "couldn't be reached). All other sections are complete.", st["body"])])
+    if summary:
+        story += _summary_paragraphs(summary, st)
+        recs = _ai_recommendations(d) or rule_recs
+        story += [Paragraph("<b>Recommendations</b>", st["body"])]
+        story += [Paragraph(f"{i}. {escape(r)}", st["body"]) for i, r in enumerate(recs, start=1)]
+    else:
+        story += [Paragraph("The AI summary isn't available for this report (no AI key is set, or the service "
+                            "couldn't be reached). All other sections are complete.", st["body"])]
 
     # --- charts
     story += [PageBreak()]
