@@ -91,6 +91,11 @@ export function Review() {
   const shown = sheet!.sections.filter((sec) => report!.sections[sec.key]?.max > 0);
   const inTest = new Set(Object.keys(report!.tasks));
   const canCorrect = s.stage === "awaiting_review";
+  // the PDF report needs a real score for every scored task: a skipped one must be scored by the examiner
+  const unscored = s.tasks.map((n) => tasks.find((x) => x.number === n)!)
+    .filter((t) => { const r = report!.tasks[t.id]; return r && r.max_score > 0 && !r.completed && !r.corrected_at; })
+    .map((t) => t.title);
+  const reportReady = s.stage !== "in_progress" && unscored.length === 0;
 
   const correct = async (number: number, body: object) => {
     refresh(await api<ExaminerSession>(`/api/sessions/${id}/tasks/${number}`, { method: "PATCH", body }));
@@ -105,7 +110,7 @@ export function Review() {
             <p className="muted">{s.template_name} · {fmtDateTime(s.started_at)} · {patientLine(s.patient)}</p>
             <StageTag stage={s.stage} examiner /></div></div>
         <div className="page-actions no-print">
-          <button className="btn primary" disabled={pdf.isPending} onClick={() => pdf.mutate()}>
+          <button className="btn primary" disabled={pdf.isPending || !reportReady} title={reportReady ? undefined : "Every task needs a score first"} onClick={() => pdf.mutate()}>
             <Icon name="file" /> {pdf.isPending ? "Preparing report… (up to a minute)" : "Download report (PDF)"}
           </button>
           <button className="btn" onClick={() => window.print()}><Icon name="print" /> Print</button>
@@ -115,6 +120,12 @@ export function Review() {
       <FormError error={remove.error?.message ?? pdf.error?.message ?? null} />
 
       {s.stage === "in_progress" && <div className="notice"><p>{s.patient.name} is still taking this test: {s.done_tasks.length} of {s.tasks.length} tasks done. The score below is provisional.</p></div>}
+      {s.stage !== "in_progress" && unscored.length > 0 && (
+        <div className="notice no-print"><b>The PDF report needs a score for every task</b>
+          <p>Not completed: {unscored.join(", ")}. {canCorrect
+            ? "Use “Correct score” on each of these tasks below to enter its score (0 if the patient couldn't do it), then download the report."
+            : "This result has been released, so its scores can't be corrected: the patient needs to take the test again."}</p></div>
+      )}
       {s.review_note && <div className="notice"><b>Your note to the patient</b><p style={{ whiteSpace: "pre-wrap" }}>{s.review_note}</p></div>}
 
       <div className="summary-grid">

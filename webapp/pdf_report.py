@@ -12,9 +12,11 @@ Laid out like the clinic's NIHSS report, as the supervising professor asked:
      recommendations (each with its source).
   5. AI-written summary, graphs, the patient's drawings, general guidance, terminology, references.
 
-Every task in the test must be completed for a report. A task that was done and earned 0 is 0;
-one the patient skipped or didn't finish has no real score, so the report is refused until the
-examiner scores it (a correction) or the patient takes the test again.
+Every scored task in the test must be completed for a report. A task that was done and earned 0
+is 0; one the patient skipped or didn't finish has no real score, so the report is refused until
+the examiner scores it (a correction) or the patient takes the test again. Memory (learning) has
+no points and can't be corrected, so it doesn't block the report; the report says its trials
+weren't recorded.
 
     GET /api/sessions/{id}/report.pdf     (the test's examiner only)
 
@@ -268,10 +270,12 @@ def _age(dob, on):
 
 
 def not_completed(s):
-    """Titles of the test's tasks with no real score: skipped, unfinished, or never reached.
-    A task the examiner scored by correction counts as done."""
+    """Titles of the test's scored tasks with no real score: skipped, unfinished, or never reached.
+    A task the examiner scored by correction counts as done. Memory (learning) has no points and
+    can't be corrected, so it never blocks the report (it would block it for good)."""
     done = {r.task_id for r in s.results if r.completed or r.corrected_at}
-    return [TASK_INFO[n][0] for n in s.tasks if TASK_IDS[n] not in done]
+    return [TASK_INFO[n][0] for n in s.tasks
+            if TASK_IDS[n] not in done and sessions.TASK_MAX_SCORES[TASK_IDS[n]] > 0]
 
 
 def _data(s):
@@ -340,6 +344,8 @@ def _finding(n, r, has_recall):
     if n == 5:
         trials = [t.get("n_recalled") for t in d.get("trials") or [] if t.get("n_recalled") is not None]
         later = "words recalled later in Task 12" if has_recall else "not scored"
+        if not r.get("completed"):
+            return f"Learning trials not recorded. No points ({later})"
         if not trials:
             return f"No points ({later})"
         enc = "adequate encoding" if trials[-1] >= 4 else "limited encoding of new words"

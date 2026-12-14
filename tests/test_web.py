@@ -1016,6 +1016,25 @@ class TestPdfReport(unittest.TestCase):
             missing = pr.not_completed(db.get(TestSession, sid))
         self.assertNotIn("Trail making", missing)
         self.assertIn("Cube copy", missing)
+        self.assertNotIn("Memory (learning)", missing)      # no points, can't be corrected: never blocks
+
+    def test_a_skipped_learning_task_does_not_block_the_report(self):
+        sid = start(self.patient, self.examiner.standard["id"])
+        crit = dict(EXAMPLE_CRITERIA)
+        with SessionLocal() as db:
+            folder = db.get(TestSession, sid).folder
+        from moca_common import make_task_result
+        for n in ALL_TASKS:
+            if n == 5:
+                self.assertEqual(self.patient.post(f"/api/sessions/{sid}/tasks/5/skip").status_code, 200)
+                continue
+            c = crit.get(n)
+            sessions._store_result(sid, folder, make_task_result(sessions.TASK_IDS[n], sum(c.values()) if c else 0,
+                                                                criteria=c, reason="scored"))
+        self.assertEqual(self.patient.post(f"/api/sessions/{sid}/finish").status_code, 200)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": ""}):
+            r = self.examiner.get(f"/api/sessions/{sid}/report.pdf")
+        self.assertEqual(r.status_code, 200, r.text[:300])
 
     def test_ai_summary_is_used_when_available(self):
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
