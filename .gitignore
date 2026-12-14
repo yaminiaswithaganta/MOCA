@@ -30,3 +30,6 @@ frontend/dist/
 # The MoCA manuals are copyrighted: keep them out of this public repo
 knowledge/manuals/*
 !knowledge/manuals/README.md
+# The research papers for the RAG are copyrighted too
+knowledge/references/*
+!knowledge/references/README.md

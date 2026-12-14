@@ -10,7 +10,10 @@ import anthropic
 import openai
 
 CLAUDE_MODEL = os.environ.get("MOCA_MANUAL_MODEL", "claude-opus-5-5")
-OPENAI_MODEL = os.environ.get("MOCA_OPENAI_MODEL", "gpt-5-mini")
+OPENAI_MODEL = os.environ.get("MOCA_OPENAI_MODEL", "gpt-5.4-mini")
+# tried in turn when OpenAI says the model above no longer exists (gpt-5-mini was retired in 2026
+# and every AI feature failed until the default was changed)
+OPENAI_FALLBACKS = ["gpt-5.4-mini", "gpt-5.5"]
 
 # what callers catch, whichever service answered
 AuthError = (anthropic.AuthenticationError, openai.AuthenticationError)
@@ -19,6 +22,7 @@ Failed = (anthropic.APIStatusError, anthropic.APIConnectionError,
           openai.APIStatusError, openai.APIConnectionError)
 
 _clients = {}
+_openai_model = [OPENAI_MODEL]        # the model in use; moves to a fallback if this one is retired
 
 
 def provider():
@@ -30,12 +34,15 @@ def provider():
     return None
 
 
+def model_name():
+    """The model that writes, as printed under the report's AI sections."""
+    return {"claude": f"{CLAUDE_MODEL} (Anthropic)", "openai": f"{_openai_model[0]} (OpenAI)"}.get(provider())
+
+
 def complete(system, prompt):
     """The model's text reply to one prompt."""
     if provider() == "openai":
-        client = _clients.setdefault("openai", openai.OpenAI())
-        response = client.responses.create(model=OPENAI_MODEL, instructions=system, input=prompt)
-        return response.output_text.strip()
+        return _openai(system, prompt)
     client = _clients.setdefault("claude", anthropic.Anthropic())
     response = client.beta.messages.create(
         model=CLAUDE_MODEL,
@@ -49,3 +56,17 @@ def complete(system, prompt):
     if response.stop_reason == "refusal":
         return ""
     return "".join(b.text for b in response.content if b.type == "text").strip()
+
+
+def _openai(system, prompt):
+    client = _clients.setdefault("openai", openai.OpenAI())
+    models = [_openai_model[0]] + [m for m in OPENAI_FALLBACKS if m != _openai_model[0]]
+    for i, model in enumerate(models):
+        try:
+            response = client.responses.create(model=model, instructions=system, input=prompt)
+        except openai.NotFoundError:          # retired or unknown model: try the next one
+            if i == len(models) - 1:
+                raise
+            continue
+        _openai_model[0] = model
+        return response.output_text.strip()

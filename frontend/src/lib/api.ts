@@ -44,7 +44,11 @@ export async function api<T = any>(path: string, { method = "GET", body, form }:
 /** A recording or photo as a local URL: <img> and <audio> can't send the token themselves. */
 export async function fileUrl(path: string) {
   const res = await fetch(path, { headers: await authHeaders() });
-  if (!res.ok) throw new ApiError("could not load the file", res.status);
+  if (!res.ok) {
+    // the server says why (for example: the report needs every task completed)
+    const data = await res.json().catch(() => ({}));
+    throw new ApiError(typeof data.detail === "string" ? data.detail : "could not load the file", res.status);
+  }
   return URL.createObjectURL(await res.blob());
 }
 

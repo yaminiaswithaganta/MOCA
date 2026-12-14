@@ -620,3 +620,33 @@ RAG prototype in `webapp/manual.py`:
 To set it up, put the manual PDFs in `knowledge/manuals/` (they aren't committed because they're
 copyrighted) and add `OPENAI_API_KEY=...` (or `ANTHROPIC_API_KEY=...`) to `.env`. To change what it knows, add or remove
 PDFs and restart the server.
+
+It also searches `knowledge/references/`: the validation, norms and guideline papers the supervising
+professor listed (Nasreddine 2005, Carson 2018, Islam 2023, Ratcliffe 2024, the two Alzheimer's
+Association 2025 guidelines, NICE NG97, Petersen 2018). They are held as PDFs or text files (full text
+where it's open access, the abstract where it's paywalled) and aren't committed either. The list and
+what each is used for is in `webapp/references.py`; `python -m webapp.references` shows which are present.
+
+The OpenAI model is `gpt-5.4-mini` (set `MOCA_OPENAI_MODEL` to change it). If OpenAI retires the model,
+the app moves to the next one in `OPENAI_FALLBACKS` in `webapp/ai.py` instead of failing.
+
+## PDF report (examiners)
+
+An examiner downloads a PDF report of a finished test (`webapp/pdf_report.py`), laid out as the
+supervising professor asked:
+
+1. Patient details, then the **total score's range and meaning** as a coloured scale (0–9 severe,
+   10–17 moderate, 18–25 mild, 26–30 normal) with the patient's range shaded, and a note on what the
+   cut-off research says.
+2. The **results table**: rows that lost points are shaded red; in the scoring criteria, what the
+   patient achieved is green and what they missed is red.
+3. **Interpretation by cognitive domain**, A to F (executive/visuospatial, naming and language,
+   attention, memory, abstraction, orientation), written from the patient's own results.
+4. Clinical impression, problems found, strengths, and **evidence-based recommendations**, only the ones
+   the results call for, each with its source.
+5. An AI-written summary grounded in the knowledge base, graphs, the patient's drawings, general guidance,
+   terminology and references.
+
+There is no report until **every task is completed**: a task the patient skipped has no real score (a
+task done and scored 0 is just 0). The download says which tasks are missing; the examiner can score them
+with a correction, or the patient can take the test again.

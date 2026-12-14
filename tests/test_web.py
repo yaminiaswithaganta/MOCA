@@ -121,6 +121,39 @@ def finished_test(patient, examiner):
     return sid
 
 
+# The supervising professor's example patient (report A-9): every task done, with these criteria
+EXAMPLE_CRITERIA = {
+    1: None, 2: None, 3: {"contour": 0, "numbers": 0, "hands": 0},
+    4: {"lion": 1, "rhino": 0, "camel": 0}, 6: {"digits_forward": 1, "digits_backward": 1},
+    7: {"letters_a": 0}, 8: {"serial7": 2}, 9: {"sentence_1": 1, "sentence_2": 0}, 10: {"fluency": 1},
+    11: {"train_bicycle": 1, "watch_ruler": 1},
+    12: {"face": 1, "velvet": 1, "church": 1, "daisy": 0, "red": 1},
+    13: {"date": 0, "month": 1, "year": 1, "day": 0, "place": 1, "city": 1},
+}
+EXAMPLE_DETAILS = {5: {"trials": [{"trial": 1, "recalled": ["face", "church", "red"], "n_recalled": 3},
+                             {"trial": 2, "recalled": ["face", "velvet", "church", "daisy", "red"], "n_recalled": 5}]},
+                   7: {"letters_a": {"errors": 3}}, 8: {"serial7": {"correct_subtractions": 3}},
+                   10: {"words_counted": 12}}
+
+
+def scored_test(patient, examiner, criteria=None, scores=None):
+    """A finished test with every task completed: criteria by task number (default: the professor's
+    example, total 17 + 1 education point); `scores` sets the tasks without criteria (1 and 2)."""
+    from moca_common import make_task_result
+    criteria = EXAMPLE_CRITERIA if criteria is None else criteria
+    sid = start(patient, examiner.standard["id"])
+    with SessionLocal() as db:
+        folder = db.get(TestSession, sid).folder
+    for n in ALL_TASKS:
+        crit = criteria.get(n)
+        score = sum(crit.values()) if crit else (scores or {}).get(n, 0)
+        std = make_task_result(sessions.TASK_IDS[n], score, criteria=crit, reason="scored in the test",
+                               details=EXAMPLE_DETAILS.get(n, {}))
+        sessions._store_result(sid, folder, std)
+    assert patient.post(f"/api/sessions/{sid}/finish").status_code == 200
+    return sid
+
+
 class TestTokens(unittest.TestCase):
     def call(self, tok):
         return client.get("/api/me", headers={"Authorization": f"Bearer {tok}"}).status_code
@@ -941,11 +974,17 @@ class TestAskTheManual(unittest.TestCase):
 
 
 class TestPdfReport(unittest.TestCase):
-    """The examiner's PDF report: only for the test's own examiner, and it's a real PDF."""
+    """The examiner's PDF report: only for the test's own examiner, only when every task is done,
+    laid out as the supervising professor asked."""
 
     def setUp(self):
         self.examiner, self.patient = new_examiner(), new_patient()
-        self.sid = finished_test(self.patient, self.examiner)
+        self.sid = scored_test(self.patient, self.examiner)
+
+    def data(self, sid=None):
+        from webapp import pdf_report as pr
+        with SessionLocal() as db:
+            return pr._data(db.get(TestSession, sid or self.sid))
 
     def test_examiner_downloads_a_pdf(self):
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": ""}):
@@ -955,12 +994,36 @@ class TestPdfReport(unittest.TestCase):
         self.assertTrue(r.content.startswith(b"%PDF"))
         self.assertIn("attachment", r.headers["content-disposition"])
 
+    def test_no_report_until_every_task_is_done(self):
+        """A skipped task has no real score, so there's no report; a task scored 0 is just 0."""
+        sid = finished_test(self.patient, self.examiner)                  # every task skipped
+        r = self.examiner.get(f"/api/sessions/{sid}/report.pdf")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("Not completed: Trail making, Cube copy", r.json()["detail"])
+        from webapp import pdf_report as pr
+        with SessionLocal() as db:                                          # trail making: 0 points, but done
+            s = db.get(TestSession, self.sid)
+            trail = next(r for r in s.results if r.task_id == "task1_trail_making")
+            self.assertEqual((trail.score, trail.completed), (0, True))
+            self.assertEqual(pr.not_completed(s), [])
+
+    def test_an_examiner_score_counts_as_done(self):
+        from webapp import pdf_report as pr
+        sid = finished_test(self.patient, self.examiner)
+        r = self.examiner.patch(f"/api/sessions/{sid}/tasks/1", {"score": 0, "note": "scored on paper"})
+        self.assertEqual(r.status_code, 200, r.text)
+        with SessionLocal() as db:
+            missing = pr.not_completed(db.get(TestSession, sid))
+        self.assertNotIn("Trail making", missing)
+        self.assertIn("Cube copy", missing)
+
     def test_ai_summary_is_used_when_available(self):
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
-                mock.patch.object(ai, "complete", return_value="**Clinical Summary**\nAll tasks skipped.") as gpt:
+                mock.patch.object(ai, "complete", return_value="**Clinical summary**\nAll tasks done.") as gpt:
             r = self.examiner.get(f"/api/sessions/{self.sid}/report.pdf")
         self.assertEqual(r.status_code, 200)
         self.assertNotIn(self.patient_name(), gpt.call_args.args[1])   # no name sent to the AI
+        self.assertIn("A. Executive Functioning and Visuospatial Abilities: 0/5", gpt.call_args_list[0].args[1])
 
     def test_report_with_a_drawing_photo(self):
         """A full-size camera photo goes in the drawings section, and the PDF stays under Vercel's
@@ -978,27 +1041,73 @@ class TestPdfReport(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text[:300])
         self.assertLess(len(r.content), 4_500_000)
 
+    def test_criteria_show_what_was_met_and_missed(self):
+        from webapp.pdf_report import MET, MISSED, criteria_cell
+        clock = criteria_cell(3, {"score": 1, "max_score": 3, "criteria": {"contour": 1, "numbers": 0, "hands": 0}})
+        self.assertIn(f'<font color="{MET}">Contour', clock)
+        self.assertIn(f'<font color="{MISSED}">Numbers', clock)
+        serial = criteria_cell(8, {"score": 2, "max_score": 3, "criteria": {"serial7": 2}})
+        self.assertIn(f'<font color="{MISSED}">2 or 3 correct', serial)     # the line that was scored
+        self.assertNotIn("color", serial.split("<br/>")[0])                # other lines stay plain
+        recall = criteria_cell(12, {"score": 4, "max_score": 5,
+                                    "criteria": {"face": 1, "velvet": 1, "church": 1, "daisy": 0, "red": 1}})
+        self.assertIn(f'<font color="{MISSED}">DAISY</font>', recall)
+
+    def test_domain_interpretation_follows_the_professors_example(self):
+        from webapp.pdf_report import interpret
+        d = self.data()
+        doms = {x["letter"]: x for x in d["domains"]}
+        self.assertEqual([(k, x["score"], x["max"]) for k, x in doms.items()],
+                         [("A", 0, 5), ("B", 3, 6), ("C", 4, 6), ("D", 4, 5), ("E", 2, 2), ("F", 4, 6)])
+        text = lambda letter: " ".join(v if isinstance(v, str) else " ".join(v)
+                                       for _, v in interpret(doms[letter], d))
+        self.assertIn("significant weakness in visuospatial construction", text("A"))
+        self.assertIn("Cognitive flexibility.", text("A"))
+        self.assertIn("rhinoceros and camel", text("B"))
+        self.assertIn("phonemic verbal fluency remains intact", text("B"))
+        self.assertIn("language proficiency, cultural familiarity", text("B"))
+        self.assertIn("digit span performance", text("C"))
+        self.assertIn("relatively preserved, with four out of five words", text("D"))
+        self.assertIn("Recognition and category-cued recall", text("D"))
+        self.assertIn("Abstract reasoning appears preserved", text("E"))
+        self.assertIn("partial disorientation to time (incorrect: date, day)", text("F"))
+
+    def test_recommendations_follow_the_findings(self):
+        from webapp import pdf_report as pr
+        d = self.data()                                   # 18/30
+        names = [row[1] for row in pr.evidence_recommendations(d)]
+        self.assertIn("Comprehensive neuropsychological evaluation", names)
+        self.assertIn("Referral to a neurologist or cognitive disorders specialist", names)
+        self.assertEqual(names[-1], "Periodic monitoring of cognitive functioning")
+        crit = {n: ({k: 1 for k in c} if c else None) for n, c in EXAMPLE_CRITERIA.items()}
+        crit[8] = {"serial7": 3}
+        normal = self.data(scored_test(self.patient, self.examiner, crit, scores={1: 1, 2: 1}))
+        self.assertEqual(normal["total"], 30)
+        self.assertEqual([row[1] for row in pr.evidence_recommendations(normal)],
+                         ["Periodic monitoring of cognitive functioning"])
+        self.assertEqual(normal["weak"], [])
+
     def test_recommendations_follow_the_clinic_rules(self):
         from webapp import pdf_report as pr
-        with SessionLocal() as db:
-            d = pr._data(db.get(TestSession, self.sid))
-            rules = pr._rule_recommendations(d)                       # every task skipped
-            self.assertTrue(pr._follows_rules(rules), rules)
-            self.assertIn("Repeat the full MoCA", rules[0])
-            good = "1. Repeat the full MoCA (0 of 12 tasks completed)\n2. Arrange a supervised retest\n3. Assess why tasks were skipped"
-            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
-                    mock.patch.object(ai, "complete", return_value=good) as gpt:
-                self.assertEqual(len(pr._ai_recommendations(d)), 3)
-                prompt = gpt.call_args.args[1]
-                self.assertIn("Write 3–5 recommendations for this patient's MoCA case.", prompt)
-                self.assertIn("Patient ID:", prompt)
-                self.assertNotIn("{case_data}", prompt)
-                self.assertNotIn("{retrieved_chunks}", prompt)
-            bad = "1. Consider a retest\n2. Refer if needed\n3. Assess should it recur"
-            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
-                    mock.patch.object(ai, "complete", return_value=bad) as gpt:
-                self.assertIsNone(pr._ai_recommendations(d))          # broke the rules twice: rule list used
-                self.assertEqual(gpt.call_count, 2)
+        d = self.data()
+        rules = pr._rule_recommendations(d)
+        self.assertTrue(pr._follows_rules(rules), rules)
+        self.assertIn("Repeat the MoCA in 6 to 12 months", rules[0])
+        self.assertIn("(Executive Functioning and Visuospatial Abilities 0/5)", rules[1])     # weakest first
+        good = "1. Repeat the MoCA (18/30)\n2. Refer for a memory evaluation (4/5)\n3. Assess executive function (0/5)"
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
+                mock.patch.object(ai, "complete", return_value=good) as gpt:
+            self.assertEqual(len(pr._ai_recommendations(d)), 3)
+            prompt = gpt.call_args.args[1]
+            self.assertIn("Write 3–5 recommendations for this patient's MoCA case.", prompt)
+            self.assertIn("Patient ID:", prompt)
+            self.assertNotIn("{case_data}", prompt)
+            self.assertNotIn("{retrieved_chunks}", prompt)
+        bad = "1. Consider a retest\n2. Refer if needed\n3. Assess should it recur"
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
+                mock.patch.object(ai, "complete", return_value=bad) as gpt:
+            self.assertIsNone(pr._ai_recommendations(d))          # broke the rules twice: rule list used
+            self.assertEqual(gpt.call_count, 2)
 
     def test_findings_follow_the_result(self):
         from webapp.pdf_report import _finding
@@ -1009,9 +1118,8 @@ class TestPdfReport(unittest.TestCase):
                          "Forward span error, backward span intact; mild isolated lapse in auditory attention")
         self.assertIn("VELVET, DAISY", _finding(12, r(3, 5, {"face": 1, "velvet": 0, "church": 1, "daisy": 0, "red": 1}), True))
         self.assertIn("(20 words; cut-off 11)", _finding(10, r(1, 1, {"fluency": 1}, {"words_counted": 20}), True))
-        self.assertIn("scored in Task 12", _finding(5, r(0, 0, d={"trials": [{"n_recalled": 4}]}), True))
+        self.assertIn("recalled later in Task 12", _finding(5, r(0, 0, d={"trials": [{"n_recalled": 4}]}), True))
         self.assertNotIn("Task 12", _finding(5, r(0, 0, d={"trials": [{"n_recalled": 4}]}), False))
-        self.assertIn("Not completed", _finding(3, {**r(0, 3), "completed": False}, True))
 
     def test_others_cannot_download(self):
         self.assertEqual(new_examiner().get(f"/api/sessions/{self.sid}/report.pdf").status_code, 404)
@@ -1019,6 +1127,47 @@ class TestPdfReport(unittest.TestCase):
 
     def patient_name(self):
         return self.patient.get("/api/me").json()["profile"]["name"]
+
+
+class TestReferences(unittest.TestCase):
+    """The professor's reference list: cited in the report, searched by the RAG when the PDF is there."""
+
+    def test_reference_pdfs_are_named_by_their_citation(self):
+        from webapp import references
+        self.assertEqual(references.short_name("Islam 2023 - anything.pdf"), "Islam et al., 2023")
+        self.assertIsNone(references.short_name("MoCA-Instructions-English_7.2.pdf"))
+        self.assertEqual(manual._title("Ratcliffe 2024 - norms.pdf"), "Ratcliffe et al., 2024")
+        self.assertEqual(manual._title("MoCA-Instructions-English_7.2.pdf"), "MoCA-Instructions-English 7.2")
+
+    def test_text_files_are_searched_too(self):
+        """Open-access articles and abstracts are saved as text files next to the PDFs."""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "Carson 2018 - abstract.txt").write_text(
+                "RESULTS: Meta-analysis revealed a cutoff score of 23/30 yielded the best diagnostic accuracy.")
+            Path(folder, "README.md").write_text("not a source")
+            lib = manual.Library([Path(folder)])
+        self.assertEqual({p.source for p in lib.passages}, {"Carson et al., 2018"})
+        self.assertEqual(lib.search("best cutoff score")[0].source, "Carson et al., 2018")
+
+    def test_a_retired_openai_model_falls_back(self):
+        import httpx
+        import openai
+        gone = openai.NotFoundError("model retired", body=None,
+                                    response=httpx.Response(404, request=httpx.Request("POST", "https://x")))
+        answer = mock.Mock(output_text=" ok ")
+        client = mock.Mock()
+        client.responses.create.side_effect = [gone, answer]
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "ANTHROPIC_API_KEY": ""}), \
+                mock.patch.dict(ai._clients, {"openai": client}), mock.patch.object(ai, "_openai_model", ["old-model"]):
+            self.assertEqual(ai.complete("system", "prompt"), "ok")
+            self.assertEqual([c.kwargs["model"] for c in client.responses.create.call_args_list],
+                             ["old-model", ai.OPENAI_FALLBACKS[0]])
+            self.assertEqual(ai.model_name(), f"{ai.OPENAI_FALLBACKS[0]} (OpenAI)")
+
+    def test_the_report_cites_only_known_references(self):
+        from webapp import pdf_report, references
+        for key in pdf_report.CITED:
+            self.assertIn(key, references.BY_KEY)
 
 
 if __name__ == "__main__":
